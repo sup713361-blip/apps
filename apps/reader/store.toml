@@ -1,0 +1,4 @@
+name = "Reader"
+summary = "Read your own text page by page on the round screen"
+version = "0.1.0"
+author = "me"
