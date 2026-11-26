@@ -136,6 +136,55 @@ fn push_num(buf: &mut [u8; 8], at: &mut usize, n: usize) {
     *at += 1;
 }
 
+// Фото: 233x233, 16 оттенков серого (4 бита на пиксель, два пикселя в байте, старший ниббл первый).
+// На экране каждый пиксель рисуется квадратом 2x2, получается ровно 466x466.
+pub const IMG_W: usize = 233;
+pub const IMG_BYTES: usize = (IMG_W * IMG_W + 1) / 2;
+pub const IMG_CHUNK: usize = 120; // байт картинки в одном сообщении (128 - "r1I" - номер куска)
+
+/// Оттенок 0..=15 в RGB565.
+pub fn gray565(level: u8) -> u16 {
+    let v = (level.min(15) as u16) * 17;
+    ((v >> 3) << 11) | ((v >> 2) << 5) | (v >> 3)
+}
+
+pub fn px(img: &[u8; IMG_BYTES], x: usize, y: usize) -> u8 {
+    let i = y * IMG_W + x;
+    let b = img[i / 2];
+    if i % 2 == 0 {
+        b >> 4
+    } else {
+        b & 15
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum ImgApplied {
+    Ignored,
+    Partial,
+    Done,
+}
+
+/// Сообщения с картинкой: "r1G" начало, "r1I" + номер куска (u16, big endian) + данные, "r1J" конец.
+pub fn apply_image(msg: &[u8], img: &mut [u8; IMG_BYTES]) -> ImgApplied {
+    match msg {
+        [b'r', b'1', b'G', ..] => {
+            img.fill(0);
+            ImgApplied::Partial
+        }
+        [b'r', b'1', b'I', hi, lo, data @ ..] => {
+            let off = (((*hi as usize) << 8) | *lo as usize) * IMG_CHUNK;
+            if off < IMG_BYTES {
+                let n = data.len().min(IMG_BYTES - off);
+                img[off..off + n].copy_from_slice(&data[..n]);
+            }
+            ImgApplied::Partial
+        }
+        [b'r', b'1', b'J', ..] => ImgApplied::Done,
+        _ => ImgApplied::Ignored,
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Applied {
     Ignored,
@@ -249,6 +298,49 @@ mod tests {
         let b = s.as_bytes();
         assert_eq!(text_of(&b[..b.len() - 1]), "Приве");
         assert_eq!(text_of(b), "Привет");
+    }
+
+    #[test]
+    fn gray_levels() {
+        assert_eq!(gray565(0), 0x0000);
+        assert_eq!(gray565(15), 0xFFFF);
+        assert!(gray565(8) > gray565(7));
+        assert_eq!(gray565(200), 0xFFFF); // выше 15 не выходит за диапазон
+    }
+
+    #[test]
+    fn pixel_packing_two_per_byte() {
+        let mut img = [0u8; IMG_BYTES];
+        img[0] = 0xA5;
+        assert_eq!(px(&img, 0, 0), 0xA);
+        assert_eq!(px(&img, 1, 0), 0x5);
+        // последний пиксель: индекс 233*233-1 = 54288 (чётный) -> старший ниббл байта 27144
+        img[IMG_BYTES - 1] = 0x70;
+        assert_eq!(px(&img, IMG_W - 1, IMG_W - 1), 7);
+    }
+
+    #[test]
+    fn image_flow_and_bounds() {
+        let mut img = [9u8; IMG_BYTES];
+        assert_eq!(apply_image(b"r1G", &mut img), ImgApplied::Partial);
+        assert!(img.iter().all(|&b| b == 0));
+        let mut m = vec![b'r', b'1', b'I', 0, 2];
+        m.extend_from_slice(&[0xAB; IMG_CHUNK]);
+        assert_eq!(apply_image(&m, &mut img), ImgApplied::Partial);
+        assert_eq!(img[2 * IMG_CHUNK], 0xAB);
+        assert_eq!(img[2 * IMG_CHUNK - 1], 0);
+        assert_eq!(img[3 * IMG_CHUNK], 0);
+        // кусок за пределами буфера и обрезка хвоста не паникуют
+        let mut far = vec![b'r', b'1', b'I', 0xFF, 0xFF];
+        far.extend_from_slice(&[1; IMG_CHUNK]);
+        assert_eq!(apply_image(&far, &mut img), ImgApplied::Partial);
+        let last = IMG_BYTES / IMG_CHUNK; // последний неполный кусок
+        let mut tail = vec![b'r', b'1', b'I', (last >> 8) as u8, last as u8];
+        tail.extend_from_slice(&[0xCD; IMG_CHUNK]);
+        assert_eq!(apply_image(&tail, &mut img), ImgApplied::Partial);
+        assert_eq!(img[IMG_BYTES - 1], 0xCD);
+        assert_eq!(apply_image(b"r1J", &mut img), ImgApplied::Done);
+        assert_eq!(apply_image(b"r1D", &mut img), ImgApplied::Ignored);
     }
 
     #[test]
