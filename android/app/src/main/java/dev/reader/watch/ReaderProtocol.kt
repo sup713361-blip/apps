@@ -8,15 +8,19 @@ import java.io.ByteArrayOutputStream
  *
  * Текст:  r1B (начало), r1D + до 120 байт текста, r1E (конец: часы сохраняют и показывают)
  * Фото:   r1G (начало), r1I + номер куска (u16 big endian) + до 120 байт картинки, r1J (конец)
+ *
+ * Текст принимает приложение Reader, фото (MINI_W x MINI_W, 4 оттенка) принимает приложение Photo
+ * и сохраняет на часах. Когда приложение приняло и сохранило всё, оно отвечает "r1K".
  */
 object ReaderProtocol {
     const val TEXT_MAX = 4094
     const val TEXT_CHUNK = 120
 
-    /** Фото 233x233, 16 оттенков серого, два пикселя в байте (старший ниббл первый). */
-    const val IMG_W = 233
-    const val IMG_BYTES = (IMG_W * IMG_W + 1) / 2
     const val IMG_CHUNK = 120
+
+    /** Мини-фото для приложения Photo: 126x126, 4 оттенка, 4 пикселя в байте (старшие биты первыми). */
+    const val MINI_W = 126
+    const val MINI_BYTES = MINI_W * MINI_W / 4
 
     private fun tag(kind: Char) = byteArrayOf('r'.code.toByte(), '1'.code.toByte(), kind.code.toByte())
 
@@ -50,7 +54,7 @@ object ReaderProtocol {
     }
 
     fun imageMessages(packed: ByteArray): List<ByteArray> {
-        require(packed.size == IMG_BYTES) { "bad image size ${packed.size}" }
+        require(packed.size == MINI_BYTES) { "bad image size ${packed.size}" }
         val msgs = ArrayList<ByteArray>()
         msgs += tag('G')
         var index = 0

@@ -1,0 +1,4 @@
+name = "PhotoHD"
+summary = "Shows one color photo that is baked into the app file"
+version = "0.1.0"
+author = "me"

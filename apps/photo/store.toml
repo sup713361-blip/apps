@@ -1,0 +1,4 @@
+name = "Photo"
+summary = "Keeps one small grayscale photo from your phone"
+version = "0.1.0"
+author = "me"

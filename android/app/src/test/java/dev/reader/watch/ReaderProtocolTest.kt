@@ -32,14 +32,14 @@ class ReaderProtocolTest {
 
     @Test
     fun imageMessagesFitAndReassemble() {
-        val packed = ByteArray(ReaderProtocol.IMG_BYTES) { (it * 7).toByte() }
+        val packed = ByteArray(ReaderProtocol.MINI_BYTES) { (it * 13).toByte() }
         val msgs = ReaderProtocol.imageMessages(packed)
         assertTrue(msgs.all { it.size <= 128 })
         assertEquals("r1G", String(msgs.first()))
         assertEquals("r1J", String(msgs.last()))
         val chunks = msgs.drop(1).dropLast(1)
-        assertEquals((ReaderProtocol.IMG_BYTES + ReaderProtocol.IMG_CHUNK - 1) / ReaderProtocol.IMG_CHUNK, chunks.size)
-        val out = ByteArray(ReaderProtocol.IMG_BYTES)
+        assertEquals((ReaderProtocol.MINI_BYTES + ReaderProtocol.IMG_CHUNK - 1) / ReaderProtocol.IMG_CHUNK, chunks.size)
+        val out = ByteArray(ReaderProtocol.MINI_BYTES)
         chunks.forEachIndexed { i, m ->
             assertEquals("r1I", String(m.copyOfRange(0, 3)))
             val index = ((m[3].toInt() and 255) shl 8) or (m[4].toInt() and 255)
@@ -50,24 +50,38 @@ class ReaderProtocolTest {
     }
 
     @Test
-    fun packBlackAndWhite() {
-        val n = ReaderProtocol.IMG_W * ReaderProtocol.IMG_W
-        val halves = IntArray(n) { if (it < n / 2) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
-        val packed = ImagePack.pack(halves)
-        assertEquals(ReaderProtocol.IMG_BYTES, packed.size)
-        assertEquals(0, ImagePack.level(packed, 0))
-        assertEquals(15, ImagePack.level(packed, n - 1))
-
-        val black = ImagePack.pack(IntArray(n) { 0xFF000000.toInt() })
+    fun packMiniBlackWhiteAndGray() {
+        val n = ReaderProtocol.MINI_W * ReaderProtocol.MINI_W
+        val black = ImagePack.packMini(IntArray(n) { 0xFF000000.toInt() })
+        assertEquals(ReaderProtocol.MINI_BYTES, black.size)
         assertTrue(black.all { it.toInt() == 0 })
+
+        val halves = IntArray(n) { if (it < n / 2) 0xFF000000.toInt() else 0xFFFFFFFF.toInt() }
+        val packed = ImagePack.packMini(halves)
+        assertEquals(0, ImagePack.levelMini(packed, 0))
+        assertEquals(3, ImagePack.levelMini(packed, n - 1))
     }
 
     @Test
-    fun previewMatchesLevels() {
-        val packed = ByteArray(ReaderProtocol.IMG_BYTES)
-        packed[0] = 0xF0.toByte()
-        val colors = ImagePack.previewColors(packed)
-        assertEquals(0xFFFFFFFF.toInt(), colors[0])
-        assertEquals(0xFF000000.toInt(), colors[1])
+    fun packMiniDithersSmoothGradient() {
+        val w = ReaderProtocol.MINI_W
+        val gradient = IntArray(w * w) {
+            val v = (it % w) * 255 / (w - 1)
+            (0xFF shl 24) or (v shl 16) or (v shl 8) or v
+        }
+        val packed = ImagePack.packMini(gradient)
+        val used = (0 until w * w).map { ImagePack.levelMini(packed, it) }.toSet()
+        assertEquals(setOf(0, 1, 2, 3), used)
+    }
+
+    @Test
+    fun miniPreviewMatchesLevels() {
+        val packed = ByteArray(ReaderProtocol.MINI_BYTES)
+        packed[0] = 0b11_00_01_10.toByte()
+        val c = ImagePack.previewColorsMini(packed)
+        assertEquals(0xFFFFFFFF.toInt(), c[0])
+        assertEquals(0xFF000000.toInt(), c[1])
+        assertEquals(0xFF555555.toInt(), c[2])
+        assertEquals(0xFFAAAAAA.toInt(), c[3])
     }
 }

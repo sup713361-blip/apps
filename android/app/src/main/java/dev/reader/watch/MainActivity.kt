@@ -3,6 +3,7 @@ package dev.reader.watch
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.AlertDialog
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Intent
@@ -23,7 +24,7 @@ import android.view.Gravity
 import android.view.View
 import android.widget.ArrayAdapter
 import android.widget.EditText
-import android.widget.HorizontalScrollView
+import android.widget.GridLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
@@ -38,11 +39,13 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 
 /**
- * Два режима: «Текст» (печатаешь, текст уходит на часы и сохраняется там) и «Галерея»
- * (выбираешь фото, выбранное показывается на часах). Связь с часами: WatchLink, второй
- * Bluetooth-клиент рядом с Nothing X; часы должны быть привязаны в Nothing X.
+ * Две вкладки: «Текст» (печатаешь, текст уходит в Reader на часах и сохраняется там) и «Галерея»
+ * (библиотека фото, которая хранится в телефоне; выбранное фото уходит в Photo на часах и остаётся там).
+ * Связь с часами: WatchLink, второй Bluetooth-клиент рядом с Nothing X; часы должны быть привязаны в Nothing X.
  */
 @SuppressLint("MissingPermission")
 class MainActivity : Activity() {
@@ -52,10 +55,13 @@ class MainActivity : Activity() {
     private var devices: List<BluetoothDevice> = emptyList()
     private var busy = false
 
-    private class Photo(val packed: ByteArray, val preview: Bitmap)
+    /** Фото в галерее: 126x126, 4 оттенка. Сам файл (3969 байт) лежит в памяти приложения. */
+    private class Photo(val file: File, val mini: ByteArray, val preview: Bitmap)
 
     private val photos = ArrayList<Photo>()
     private var selected = -1
+    private var saveCounter = 0
+    private val libDir by lazy { File(filesDir, "photos").also { it.mkdirs() } }
 
     private lateinit var spinner: Spinner
     private lateinit var status: TextView
@@ -64,7 +70,7 @@ class MainActivity : Activity() {
     private lateinit var counter: TextView
     private lateinit var textPanel: LinearLayout
     private lateinit var galleryPanel: LinearLayout
-    private lateinit var strip: LinearLayout
+    private lateinit var grid: GridLayout
     private lateinit var preview: ImageView
     private lateinit var caption: TextView
     private lateinit var btnTextTab: MaterialButton
@@ -74,6 +80,11 @@ class MainActivity : Activity() {
     private lateinit var btnPick: MaterialButton
     private lateinit var btnRemove: MaterialButton
     private lateinit var btnSendPhoto: MaterialButton
+    private lateinit var btnHd: MaterialButton
+    private lateinit var btnTemplate: MaterialButton
+    private lateinit var hdInfo: TextView
+    private var pendingPackage: ByteArray? = null
+    private val templateFile by lazy { File(filesDir, "photohd-template.wp2app") }
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
@@ -82,6 +93,8 @@ class MainActivity : Activity() {
         setContentView(buildUi())
         showTab(textTab = true)
         loadDevices()
+        loadLibrary()
+        updateHdInfo()
     }
 
     override fun onDestroy() {
@@ -163,31 +176,37 @@ class MainActivity : Activity() {
 
         // --- Галерея
         galleryPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        btnPick = button("Выбрать фото") { pickPhotos() }
-        strip = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val stripScroll = HorizontalScrollView(this).apply { addView(strip) }
+        btnPick = button("Добавить фото в галерею") { pickPhotos() }
+        grid = GridLayout(this).apply { columnCount = COLUMNS }
         preview = ImageView(this).apply {
             scaleType = ImageView.ScaleType.FIT_CENTER
             setBackgroundColor(Color.BLACK)
         }
-        caption = text("Фото не выбрано")
-        btnSendPhoto = button("Показать на часах") { sendPhoto() }
-        btnRemove = button("Убрать из списка") { removeSelected() }
+        caption = text("Галерея пуста. Добавь фото: они останутся в приложении.")
+        btnSendPhoto = button("Быстро на часы (Photo, 126x126, серое)") { sendPhoto() }
+        btnHd = button("Цветное HD: создать файл приложения") { createHd() }
+        btnTemplate = button("Выбрать шаблон photohd.wp2app") { pickTemplate() }
+        hdInfo = text("")
+        btnRemove = button("Удалить из галереи") { removeSelected() }
         galleryPanel.addView(btnPick)
-        galleryPanel.addView(stripScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(80)))
-        galleryPanel.addView(preview, LinearLayout.LayoutParams(dp(260), dp(260)).apply { topMargin = dp(8) })
+        galleryPanel.addView(grid, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(8) })
+        galleryPanel.addView(preview, LinearLayout.LayoutParams(dp(220), dp(220)).apply { topMargin = dp(8); gravity = Gravity.CENTER_HORIZONTAL })
         galleryPanel.addView(caption)
         galleryPanel.addView(btnSendPhoto)
+        galleryPanel.addView(btnHd)
+        galleryPanel.addView(btnTemplate)
+        galleryPanel.addView(hdInfo)
         galleryPanel.addView(btnRemove)
         root.addView(galleryPanel)
 
         root.addView(
             text(
-                "Перед отправкой открой приложение Reader на часах и не давай экрану погаснуть. " +
-                    "Часы должны быть привязаны в Nothing X, на них нужна прошивка с App Loader. " +
-                    "Текст остаётся на часах, фото нет: после выхода из Reader его надо отправить снова. " +
-                    "Фото упрощаются до 233x233 и 16 оттенков серого, мелкий текст на них не прочитать: " +
-                    "для учебного текста лучше вводить текст.",
+                "Текст и быстрые фото отправляются по Bluetooth: открой на часах Reader (текст) или Photo (фото) " +
+                    "и не давай экрану погаснуть. Часы должны быть привязаны в Nothing X, на них нужна прошивка с App Loader. " +
+                    "Быстрое фото хранится в 4 КБ: 126x126 и 4 оттенка серого. " +
+                    "Цветное HD (233x233, 256 цветов) в 4 КБ не влезает, поэтому оно зашивается в отдельное приложение для часов: " +
+                    "создай файл и поставь его на часы через Sideloader, как ставил Reader. Одно фото = одно приложение в меню часов. " +
+                    "Мелкий текст на фото всё равно не прочитать: для учебного текста лучше вводить текст.",
                 12f
             ),
             LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -297,14 +316,22 @@ class MainActivity : Activity() {
     }
 
     private fun explain(status: Int) = when (status) {
-        WatchLink.STATUS_NO_APP -> "Открой приложение Reader на часах и повтори"
+        WatchLink.STATUS_NO_APP -> "Открой нужное приложение на часах (Reader для текста, Photo для фото) и повтори"
         WatchLink.STATUS_PAUSED -> "Часы на паузе: разбуди экран и повтори"
         WatchLink.STATUS_FULL -> "Часы не успевают принимать, повтори"
         WatchLink.STATUS_NO_REPLY -> "Часы не отвечают: подключись заново"
         else -> "Часы отказали (код $status)"
     }
 
-    private fun sendMessages(msgs: List<ByteArray>, done: String) {
+    /** Ждёт "r1K": приложение на часах приняло и сохранило всё. */
+    private suspend fun waitForAck(l: WatchLink): Boolean {
+        while (true) {
+            val e = l.events.receive()
+            if (e.size >= 3 && e[0] == 'r'.code.toByte() && e[1] == '1'.code.toByte() && e[2] == 'K'.code.toByte()) return true
+        }
+    }
+
+    private fun sendMessages(msgs: List<ByteArray>, done: String, noAck: String) {
         val l = link
         if (l == null || !l.connected) {
             setStatus("Сначала нажми «Подключить»")
@@ -319,14 +346,31 @@ class MainActivity : Activity() {
         setStatus("Отправляю...")
         scope.launch {
             var error: String? = null
+            var note: String? = null
             try {
-                for ((i, m) in msgs.withIndex()) {
-                    val st = l.send(m)
-                    if (st != WatchLink.STATUS_OK) {
-                        error = explain(st)
-                        break
+                // PING: какое приложение сейчас открыто на часах и можно ли ему писать.
+                val ping = l.ping()
+                if (ping == null) {
+                    error = explain(WatchLink.STATUS_NO_REPLY)
+                } else if (ping.first == 0xFF) {
+                    error = explain(WatchLink.STATUS_NO_APP)
+                } else if ((ping.second and 2) != 0) {
+                    error = explain(WatchLink.STATUS_PAUSED)
+                }
+                if (error == null) {
+                    while (l.events.tryReceive().isSuccess) { /* выбрасываем старые события */ }
+                    for ((i, m) in msgs.withIndex()) {
+                        val st = l.send(m)
+                        if (st != WatchLink.STATUS_OK) {
+                            error = explain(st)
+                            break
+                        }
+                        progress.progress = i + 1
                     }
-                    progress.progress = i + 1
+                }
+                if (error == null) {
+                    val acked = withTimeoutOrNull(4000) { waitForAck(l) } == true
+                    if (!acked) note = noAck
                 }
             } catch (e: TimeoutCancellationException) {
                 error = "Часы не ответили вовремя"
@@ -339,17 +383,41 @@ class MainActivity : Activity() {
                 setButtons(true)
                 progress.visibility = View.GONE
             }
-            setStatus(error ?: done)
+            setStatus(error ?: note ?: done)
         }
     }
 
     // ---------------------------------------------------------------- Текст
 
     private fun sendText() {
-        sendMessages(ReaderProtocol.textMessages(input.text.toString()), "Текст отправлен. Листай на часах короной.")
+        sendMessages(
+            ReaderProtocol.textMessages(input.text.toString()),
+            "Текст отправлен и сохранён на часах. Листай короной.",
+            "Отправлено, но Reader не подтвердил приём. Проверь, что на часах открыт именно Reader."
+        )
     }
 
     // ---------------------------------------------------------------- Галерея
+
+    private fun toPhoto(file: File, mini: ByteArray): Photo {
+        val w = ReaderProtocol.MINI_W
+        return Photo(file, mini, Bitmap.createBitmap(ImagePack.previewColorsMini(mini), w, w, Bitmap.Config.ARGB_8888))
+    }
+
+    /** Фото, сохранённые раньше (по одному файлу на фото, 3969 байт). */
+    private fun loadLibrary() {
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                libDir.listFiles { f -> f.name.endsWith(".mini") }.orEmpty().sortedBy { it.name }.mapNotNull { f ->
+                    val bytes = runCatching { f.readBytes() }.getOrNull()
+                    if (bytes != null && bytes.size == ReaderProtocol.MINI_BYTES) toPhoto(f, bytes) else null
+                }
+            }
+            photos.addAll(loaded)
+            if (photos.isNotEmpty()) selected = 0
+            rebuildGrid()
+        }
+    }
 
     private fun pickPhotos() {
         val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
@@ -357,13 +425,24 @@ class MainActivity : Activity() {
             addCategory(Intent.CATEGORY_OPENABLE)
             putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
         }
-        startActivityForResult(Intent.createChooser(intent, "Выбери фото"), 7)
+        startActivityForResult(Intent.createChooser(intent, "Выбери фото"), REQ_PHOTOS)
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
-        if (requestCode != 7 || resultCode != RESULT_OK || data == null) return
+        if (resultCode != RESULT_OK || data == null) return
+        when (requestCode) {
+            REQ_TEMPLATE -> {
+                data.data?.let { saveTemplate(it) }
+                return
+            }
+            REQ_SAVE_PACKAGE -> {
+                data.data?.let { writePackage(it) }
+                return
+            }
+        }
+        if (requestCode != REQ_PHOTOS) return
         val uris = ArrayList<Uri>()
         data.clipData?.let { clip ->
             for (i in 0 until clip.itemCount) uris += clip.getItemAt(i).uri
@@ -373,23 +452,17 @@ class MainActivity : Activity() {
         scope.launch {
             var failed = 0
             for (uri in uris) {
-                val photo = withContext(Dispatchers.Default) { runCatching { loadPhoto(uri) }.getOrNull() }
+                val photo = withContext(Dispatchers.Default) { runCatching { importPhoto(uri) }.getOrNull() }
                 if (photo == null) failed++ else photos += photo
             }
-            rebuildStrip()
-            if (selected < 0 && photos.isNotEmpty()) select(0)
-            setStatus(if (failed > 0) "Не удалось открыть фото: $failed" else "Фото добавлены: ${photos.size}")
+            if (photos.isNotEmpty()) selected = photos.size - 1
+            rebuildGrid()
+            setStatus(if (failed > 0) "Не удалось открыть фото: $failed" else "В галерее фото: ${photos.size}")
         }
     }
 
-    /** Фото -> квадрат 233x233 с чёрными полями -> 16 оттенков серого. */
-    private fun loadPhoto(uri: Uri): Photo {
-        val source = ImageDecoder.createSource(contentResolver, uri)
-        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-            decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 1000))
-        }
-        val w = ReaderProtocol.IMG_W
+    /** Фото -> квадрат с чёрными полями -> пиксели ARGB. */
+    private fun squarePixels(bitmap: Bitmap, w: Int): IntArray {
         val square = Bitmap.createBitmap(w, w, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(square)
         canvas.drawColor(Color.BLACK)
@@ -402,24 +475,44 @@ class MainActivity : Activity() {
             RectF((w - dw) / 2, (w - dh) / 2, (w + dw) / 2, (w + dh) / 2),
             Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
         )
-        bitmap.recycle()
         val pixels = IntArray(w * w)
         square.getPixels(pixels, 0, w, 0, 0, w, w)
         square.recycle()
-        val packed = ImagePack.pack(pixels)
-        val shown = Bitmap.createBitmap(ImagePack.previewColors(packed), w, w, Bitmap.Config.ARGB_8888)
-        return Photo(packed, shown)
+        return pixels
     }
 
-    private fun rebuildStrip() {
-        strip.removeAllViews()
+    /** Фото из галереи телефона -> 126x126 в 4 оттенка -> файл в памяти приложения. */
+    private fun importPhoto(uri: Uri): Photo {
+        val source = ImageDecoder.createSource(contentResolver, uri)
+        val bitmap = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            decoder.setTargetSampleSize(maxOf(1, maxOf(info.size.width, info.size.height) / 1000))
+        }
+        val mini = ImagePack.packMini(squarePixels(bitmap, ReaderProtocol.MINI_W))
+        val hd = HdPack.pack(squarePixels(bitmap, HdPack.W))
+        bitmap.recycle()
+        val base = "%013d_%04d".format(System.currentTimeMillis(), saveCounter++)
+        File(libDir, "$base.hd").writeBytes(hd) // сначала HD, а .mini последним: по нему библиотека находит фото
+        val file = File(libDir, "$base.mini")
+        file.writeBytes(mini)
+        return toPhoto(file, mini)
+    }
+
+    private fun rebuildGrid() {
+        grid.removeAllViews()
+        val cell = (resources.displayMetrics.widthPixels - dp(32)) / COLUMNS - dp(4)
         photos.forEachIndexed { i, p ->
             val iv = ImageView(this).apply {
                 setImageBitmap(p.preview)
                 scaleType = ImageView.ScaleType.CENTER_CROP
                 setOnClickListener { select(i) }
             }
-            strip.addView(iv, LinearLayout.LayoutParams(dp(72), dp(72)).apply { setMargins(dp(4), dp(4), dp(4), dp(4)) })
+            val lp = GridLayout.LayoutParams().apply {
+                width = cell
+                height = cell
+                setMargins(dp(2), dp(2), dp(2), dp(2))
+            }
+            grid.addView(iv, lp)
         }
         refreshSelection()
     }
@@ -430,22 +523,29 @@ class MainActivity : Activity() {
     }
 
     private fun refreshSelection() {
-        for (i in 0 until strip.childCount) strip.getChildAt(i).alpha = if (i == selected) 1f else 0.45f
+        for (i in 0 until grid.childCount) grid.getChildAt(i).alpha = if (i == selected) 1f else 0.45f
         val p = photos.getOrNull(selected)
         if (p == null) {
             preview.setImageDrawable(null)
-            caption.text = "Фото не выбрано"
+            caption.text = "Галерея пуста. Добавь фото: они останутся в приложении."
         } else {
-            preview.setImageBitmap(p.preview)
-            caption.text = "Выбрано фото ${selected + 1} из ${photos.size}. Так его увидят часы."
+            val hd = runCatching { hdFileOf(p).takeIf { it.exists() }?.readBytes() }.getOrNull()
+            if (hd != null && hd.size == HdPack.TOTAL) {
+                preview.setImageBitmap(Bitmap.createBitmap(HdPack.previewColors(hd), HdPack.W, HdPack.W, Bitmap.Config.ARGB_8888))
+            } else {
+                preview.setImageBitmap(p.preview)
+            }
+            caption.text = "Фото ${selected + 1} из ${photos.size}. В превью цветная HD-версия; быстрая версия серая и меньше."
         }
     }
 
     private fun removeSelected() {
-        if (selected !in photos.indices) return
+        val p = photos.getOrNull(selected) ?: return
+        runCatching { p.file.delete() }
+        runCatching { hdFileOf(p).delete() }
         photos.removeAt(selected)
         selected = if (photos.isEmpty()) -1 else minOf(selected, photos.size - 1)
-        rebuildStrip()
+        rebuildGrid()
     }
 
     private fun sendPhoto() {
@@ -454,6 +554,115 @@ class MainActivity : Activity() {
             setStatus("Сначала выбери фото")
             return
         }
-        sendMessages(ReaderProtocol.imageMessages(p.packed), "Фото отправлено. На часах оно после последней страницы текста.")
+        sendMessages(
+            ReaderProtocol.imageMessages(p.mini),
+            "Фото сохранено на часах. В Photo оно открывается сразу.",
+            "Отправлено, но Photo не подтвердил приём. Проверь, что на часах открыт именно Photo."
+        )
+    }
+
+    // ---------------------------------------------------------------- Цветное HD: файл приложения
+
+    private fun hdFileOf(p: Photo) = File(p.file.path.removeSuffix(".mini") + ".hd")
+
+    private fun updateHdInfo() {
+        hdInfo.text = if (templateFile.exists()) "Шаблон photohd.wp2app выбран." else "Шаблон не выбран: возьми photohd.wp2app из сборки (watch-apps)."
+    }
+
+    private fun pickTemplate() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            type = "*/*"
+            addCategory(Intent.CATEGORY_OPENABLE)
+        }
+        startActivityForResult(intent, REQ_TEMPLATE)
+    }
+
+    private fun saveTemplate(uri: Uri) {
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = contentResolver.openInputStream(uri)!!.use { it.readBytes() }
+                    if (!WatchPackage.hasPhotoSlot(bytes)) return@runCatching false
+                    templateFile.writeBytes(bytes)
+                    true
+                }.getOrDefault(false)
+            }
+            updateHdInfo()
+            setStatus(if (ok) "Шаблон принят" else "Это не photohd.wp2app: выбери файл из сборки watch-apps")
+        }
+    }
+
+    private fun createHd() {
+        val p = photos.getOrNull(selected)
+        if (p == null) {
+            setStatus("Сначала выбери фото")
+            return
+        }
+        if (!templateFile.exists()) {
+            setStatus("Сначала выбери шаблон photohd.wp2app (кнопка ниже)")
+            return
+        }
+        if (!hdFileOf(p).exists()) {
+            setStatus("У этого фото нет HD-версии: удали его из галереи и добавь заново")
+            return
+        }
+        val prefs = getSharedPreferences("reader", MODE_PRIVATE)
+        val n = prefs.getInt("hd_n", 0) + 1
+        val input = EditText(this).apply {
+            setText("Photo $n")
+            setSingleLine()
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Название в меню часов")
+            .setView(input)
+            .setPositiveButton("Создать") { _, _ -> buildHd(p, input.text.toString().trim(), n) }
+            .setNegativeButton("Отмена", null)
+            .show()
+    }
+
+    private fun buildHd(p: Photo, name: String, n: Int) {
+        scope.launch {
+            val result = withContext(Dispatchers.Default) {
+                runCatching {
+                    val payload = hdFileOf(p).readBytes()
+                    require(payload.size == HdPack.TOTAL) { "Файл фото повреждён" }
+                    // версия растёт со временем, чтобы повторная установка не считалась старой
+                    val version = (System.currentTimeMillis() / 1000 - 1_767_225_600L).toInt()
+                    WatchPackage.patch(templateFile.readBytes(), name, version, payload)
+                }
+            }
+            result.onSuccess { bytes ->
+                pendingPackage = bytes
+                getSharedPreferences("reader", MODE_PRIVATE).edit().putInt("hd_n", n).apply()
+                val fileName = name.replace(Regex("[^A-Za-z0-9_-]"), "_").ifEmpty { "photo$n" } + ".wp2app"
+                val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                    type = "application/octet-stream"
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    putExtra(Intent.EXTRA_TITLE, fileName)
+                }
+                startActivityForResult(intent, REQ_SAVE_PACKAGE)
+            }.onFailure { setStatus("Не получилось: ${it.message}") }
+        }
+    }
+
+    private fun writePackage(uri: Uri) {
+        val bytes = pendingPackage ?: return
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching { contentResolver.openOutputStream(uri)!!.use { it.write(bytes) } }.isSuccess
+            }
+            pendingPackage = null
+            setStatus(
+                if (ok) "Файл сохранён. Открой Sideloader и поставь его на часы: фото появится как приложение в меню."
+                else "Не удалось сохранить файл"
+            )
+        }
+    }
+
+    private companion object {
+        const val COLUMNS = 3
+        const val REQ_PHOTOS = 7
+        const val REQ_TEMPLATE = 8
+        const val REQ_SAVE_PACKAGE = 9
     }
 }
