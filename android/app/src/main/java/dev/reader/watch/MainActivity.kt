@@ -254,6 +254,7 @@ class MainActivity : Activity() {
         aiPanel.addView(aiUrl)
         aiPanel.addView(aiKey)
         aiPanel.addView(aiModel)
+        aiPanel.addView(button("Показать доступные модели") { showModels() })
         aiPanel.addView(button("Сохранить настройки") { saveAiFields() })
         aiPanel.addView(button("Проверить ИИ") { testAi() })
         aiPanel.addView(btnChat)
@@ -667,8 +668,47 @@ class MainActivity : Activity() {
             val r = runCatching { AiClient.ask(s, Subjects.systemPrompt(0), emptyList(), "Реши: 2 + 3 * 4") }
             aiStatus.text = r.fold(
                 { "ИИ отвечает:\n" + ChatProtocol.forWatch(it) },
-                { e -> if (e is AiError) "Ошибка ${e.code}: ${e.shortMessage}" else "Не получилось: ${e.message}" }
+                { e ->
+                    if (e is AiError) {
+                        "Ошибка ${e.code}: ${e.shortMessage}" +
+                            if (e.code == 404) "\nМодель недоступна ключу: нажми «Показать доступные модели»." else ""
+                    } else {
+                        "Не получилось: ${e.message}"
+                    }
+                }
             )
+        }
+    }
+
+    /** Спрашивает у сервиса, какие модели доступны этому ключу, и даёт выбрать одну из них. */
+    private fun showModels() {
+        saveAiFields()
+        val s = AiStore.load(this)
+        if (s == null) {
+            aiStatus.text = "Сначала введи ключ"
+            return
+        }
+        aiStatus.text = "Спрашиваю список моделей..."
+        scope.launch {
+            val r = runCatching { AiClient.models(s) }
+            r.onSuccess { list ->
+                if (list.isEmpty()) {
+                    aiStatus.text = "Сервис не вернул моделей"
+                    return@onSuccess
+                }
+                aiStatus.text = "Доступно моделей: ${list.size}. Выбери одну."
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle("Модели, доступные ключу")
+                    .setItems(list.toTypedArray()) { _, i ->
+                        aiModel.setText(list[i])
+                        saveAiFields()
+                        aiStatus.text = "Выбрана модель ${list[i]}. Нажми «Проверить ИИ»."
+                    }
+                    .setNegativeButton("Отмена", null)
+                    .show()
+            }.onFailure { e ->
+                aiStatus.text = if (e is AiError) "Ошибка ${e.code}: ${e.shortMessage}" else "Не получилось: ${e.message}"
+            }
         }
     }
 

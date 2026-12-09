@@ -38,6 +38,7 @@ object AiStore {
 /** Запрос к нейросети: Claude (Anthropic) или любой сервис с OpenAI-совместимым API. */
 object AiClient {
     private const val MAX_TOKENS = 700
+    private const val MAX_TOKENS_OPENAI = 1500 // у «думающих» моделей часть лимита уходит на рассуждения
     const val DEFAULT_CLAUDE_MODEL = "claude-haiku-5-5"
 
     suspend fun ask(s: AiSettings, system: String, history: List<Pair<String, String>>, question: String): String =
@@ -78,7 +79,8 @@ object AiClient {
         val all = JSONArray().put(JSONObject().put("role", "system").put("content", system))
         val rest = messages(history, question)
         for (i in 0 until rest.length()) all.put(rest.getJSONObject(i))
-        val body = JSONObject().put("model", s.model).put("max_tokens", MAX_TOKENS).put("messages", all)
+        val body = JSONObject().put("model", s.model).put("max_tokens", MAX_TOKENS_OPENAI).put("messages", all)
+        if (s.model.contains("gpt-oss", ignoreCase = true)) body.put("reasoning_effort", "low")
         val resp = post(
             s.baseUrl.trimEnd('/') + "/chat/completions",
             mapOf("Authorization" to "Bearer ${s.apiKey}"),
@@ -88,16 +90,38 @@ object AiClient {
             .optString("content").trim()
     }
 
-    private fun post(url: String, headers: Map<String, String>, body: String): String {
+    /** Модели, доступные этому ключу (для выбора в приложении). */
+    suspend fun models(s: AiSettings): List<String> = withContext(Dispatchers.IO) {
+        val resp = if (s.provider == AiStore.OPENAI) {
+            require(s.baseUrl.isNotEmpty()) { "Не указан адрес API" }
+            request("GET", s.baseUrl.trimEnd('/') + "/models", mapOf("Authorization" to "Bearer ${s.apiKey}"), null)
+        } else {
+            request("GET", "https://api.anthropic.com/v1/models", mapOf("x-api-key" to s.apiKey, "anthropic-version" to "2023-06-01"), null)
+        }
+        val data = JSONObject(resp).getJSONArray("data")
+        val skip = listOf("whisper", "tts", "orpheus", "guard", "embed", "playai", "transcribe")
+        val ids = ArrayList<String>()
+        for (i in 0 until data.length()) {
+            val id = data.getJSONObject(i).optString("id")
+            if (id.isNotEmpty() && skip.none { id.contains(it, ignoreCase = true) }) ids += id
+        }
+        ids.sorted()
+    }
+
+    private fun post(url: String, headers: Map<String, String>, body: String): String = request("POST", url, headers, body)
+
+    private fun request(method: String, url: String, headers: Map<String, String>, body: String?): String {
         val conn = URL(url).openConnection() as HttpURLConnection
         try {
-            conn.requestMethod = "POST"
+            conn.requestMethod = method
             conn.connectTimeout = 15_000
             conn.readTimeout = 45_000
-            conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
             for ((k, v) in headers) conn.setRequestProperty(k, v)
-            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (body != null) {
+                conn.doOutput = true
+                conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            }
             val code = conn.responseCode
             val stream = if (code in 200..299) conn.inputStream else conn.errorStream
             val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()

@@ -24,6 +24,7 @@ class ChatBridge(private val settings: () -> AiSettings?) {
         } catch (e: AiError) {
             val why = when (e.code) {
                 401, 403 -> "проверь ключ"
+                404 -> "модель недоступна ключу: выбери другую во вкладке ИИ"
                 429 -> "слишком много запросов или кончился лимит"
                 else -> e.shortMessage
             }
