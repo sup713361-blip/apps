@@ -1,0 +1,50 @@
+name: Unpack zip
+
+on:
+  push:
+    paths: ["inbox/*.zip"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  unpack:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Unpack
+        shell: bash
+        run: |
+          shopt -s nullglob
+          zips=(inbox/*.zip)
+          if [ ${#zips[@]} -eq 0 ]; then
+            echo "В папке inbox нет zip"
+            exit 0
+          fi
+          for z in "${zips[@]}"; do
+            echo "Распаковываю $z"
+            tmp=$(mktemp -d)
+            unzip -q -o "$z" -d "$tmp"
+            src="$tmp"
+            if [ "$(ls -A "$tmp" | wc -l)" -eq 1 ] && [ -d "$tmp/$(ls -A "$tmp")" ]; then
+              src="$tmp/$(ls -A "$tmp")"
+            fi
+            rm -rf "$src/.github/workflows"
+            cp -a "$src"/. ./
+            git rm -q -f "$z"
+          done
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add -A
+          git commit -m "Распаковка zip из inbox" || { echo "нечего коммитить"; exit 0; }
+          git push
+
+      - name: Start builds
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh workflow run build-reader.yml || true
+          gh workflow run build-android.yml || true

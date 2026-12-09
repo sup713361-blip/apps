@@ -51,7 +51,11 @@ import java.io.File
 class MainActivity : Activity() {
 
     private val scope = MainScope()
-    private var link: WatchLink? = null
+    private var link: WatchLink?
+        get() = Connection.link
+        set(value) {
+            Connection.link = value
+        }
     private var devices: List<BluetoothDevice> = emptyList()
     private var busy = false
 
@@ -75,6 +79,14 @@ class MainActivity : Activity() {
     private lateinit var caption: TextView
     private lateinit var btnTextTab: MaterialButton
     private lateinit var btnGalleryTab: MaterialButton
+    private lateinit var btnAiTab: MaterialButton
+    private lateinit var aiPanel: LinearLayout
+    private lateinit var providerSpinner: Spinner
+    private lateinit var aiUrl: EditText
+    private lateinit var aiKey: EditText
+    private lateinit var aiModel: EditText
+    private lateinit var aiStatus: TextView
+    private lateinit var btnChat: MaterialButton
     private lateinit var btnConnect: MaterialButton
     private lateinit var btnSendText: MaterialButton
     private lateinit var btnPick: MaterialButton
@@ -90,16 +102,28 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Connection.activityAlive = true
         setContentView(buildUi())
-        showTab(textTab = true)
+        showTab(0)
         loadDevices()
         loadLibrary()
         updateHdInfo()
+        loadAiFields()
+        if (link?.connected == true) setStatus("Подключено к часам")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshChatUi()
     }
 
     override fun onDestroy() {
-        link?.close()
-        link = null
+        Connection.activityAlive = false
+        // если служба чата работает, соединение с часами остаётся ей
+        if (!BridgeService.running) {
+            link?.close()
+            link = null
+        }
         scope.cancel()
         super.onDestroy()
     }
@@ -143,12 +167,14 @@ class MainActivity : Activity() {
         }
         root.addView(progress, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        btnTextTab = button("Текст") { showTab(true) }
-        btnGalleryTab = button("Галерея") { showTab(false) }
+        btnTextTab = button("Текст") { showTab(0) }
+        btnGalleryTab = button("Галерея") { showTab(1) }
+        btnAiTab = button("ИИ") { showTab(2) }
         val tabs = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             addView(btnTextTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
             addView(btnGalleryTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            addView(btnAiTab, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         }
         root.addView(tabs, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = dp(12)
@@ -199,6 +225,49 @@ class MainActivity : Activity() {
         galleryPanel.addView(btnRemove)
         root.addView(galleryPanel)
 
+        // --- ИИ (чат с часами)
+        aiPanel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        providerSpinner = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@MainActivity,
+                android.R.layout.simple_spinner_item,
+                listOf("Claude (Anthropic)", "OpenAI-совместимый сервис")
+            ).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        }
+        aiUrl = EditText(this).apply {
+            hint = "Адрес API (только для OpenAI-совместимого)"
+            setSingleLine()
+        }
+        aiKey = EditText(this).apply {
+            hint = "Ключ API"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        aiModel = EditText(this).apply {
+            hint = "Модель (для Claude можно оставить пустым)"
+            setSingleLine()
+        }
+        aiStatus = text("")
+        btnChat = button("Запустить чат с часами") { toggleChat() }
+        aiPanel.addView(text("Нейросеть для приложения Chat на часах", 16f, bold = true))
+        aiPanel.addView(providerSpinner)
+        aiPanel.addView(aiUrl)
+        aiPanel.addView(aiKey)
+        aiPanel.addView(aiModel)
+        aiPanel.addView(button("Сохранить настройки") { saveAiFields() })
+        aiPanel.addView(button("Проверить ИИ") { testAi() })
+        aiPanel.addView(btnChat)
+        aiPanel.addView(aiStatus)
+        aiPanel.addView(
+            text(
+                "Ключ API берут у сервиса с нейросетью. У большинства сервисов аккаунт и оплата только с 18 лет, " +
+                    "так что ключ получи вместе с родителями или взрослым. Ключ хранится только в этом телефоне. " +
+                    "Запусти чат, подключись к часам, открой на часах приложение Chat и выбери предмет.",
+                12f
+            )
+        )
+        root.addView(aiPanel)
+
         root.addView(
             text(
                 "Текст и быстрые фото отправляются по Bluetooth: открой на часах Reader (текст) или Photo (фото) " +
@@ -221,11 +290,13 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showTab(textTab: Boolean) {
-        textPanel.visibility = if (textTab) View.VISIBLE else View.GONE
-        galleryPanel.visibility = if (textTab) View.GONE else View.VISIBLE
-        btnTextTab.alpha = if (textTab) 1f else 0.5f
-        btnGalleryTab.alpha = if (textTab) 0.5f else 1f
+    private fun showTab(tab: Int) {
+        textPanel.visibility = if (tab == 0) View.VISIBLE else View.GONE
+        galleryPanel.visibility = if (tab == 1) View.VISIBLE else View.GONE
+        aiPanel.visibility = if (tab == 2) View.VISIBLE else View.GONE
+        btnTextTab.alpha = if (tab == 0) 1f else 0.5f
+        btnGalleryTab.alpha = if (tab == 1) 1f else 0.5f
+        btnAiTab.alpha = if (tab == 2) 1f else 0.5f
     }
 
     private fun setStatus(s: String) {
@@ -277,6 +348,7 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 1) return
         if (hasBluetoothPermission()) loadDevices() else setStatus("Без разрешения на Bluetooth приложение не работает")
     }
 
@@ -559,6 +631,76 @@ class MainActivity : Activity() {
             "Фото сохранено на часах. В Photo оно открывается сразу.",
             "Отправлено, но Photo не подтвердил приём. Проверь, что на часах открыт именно Photo."
         )
+    }
+
+    // ---------------------------------------------------------------- ИИ: чат с часами
+
+    private fun loadAiFields() {
+        val p = getSharedPreferences("ai", MODE_PRIVATE)
+        providerSpinner.setSelection(if (p.getString("provider", AiStore.CLAUDE) == AiStore.OPENAI) 1 else 0)
+        aiUrl.setText(p.getString("url", ""))
+        aiKey.setText(p.getString("key", ""))
+        aiModel.setText(p.getString("model", ""))
+    }
+
+    private fun currentAiSettings() = AiSettings(
+        if (providerSpinner.selectedItemPosition == 1) AiStore.OPENAI else AiStore.CLAUDE,
+        aiUrl.text.toString().trim(),
+        aiKey.text.toString().trim(),
+        aiModel.text.toString().trim()
+    )
+
+    private fun saveAiFields() {
+        AiStore.save(this, currentAiSettings())
+        aiStatus.text = "Настройки сохранены"
+    }
+
+    private fun testAi() {
+        saveAiFields()
+        val s = AiStore.load(this)
+        if (s == null) {
+            aiStatus.text = "Сначала введи ключ"
+            return
+        }
+        aiStatus.text = "Спрашиваю..."
+        scope.launch {
+            val r = runCatching { AiClient.ask(s, Subjects.systemPrompt(0), emptyList(), "Реши: 2 + 3 * 4") }
+            aiStatus.text = r.fold(
+                { "ИИ отвечает:\n" + ChatProtocol.forWatch(it) },
+                { e -> if (e is AiError) "Ошибка ${e.code}: ${e.shortMessage}" else "Не получилось: ${e.message}" }
+            )
+        }
+    }
+
+    private fun toggleChat() {
+        if (BridgeService.running) {
+            stopService(Intent(this, BridgeService::class.java))
+            btnChat.text = "Запустить чат с часами"
+            aiStatus.text = "Чат остановлен"
+            return
+        }
+        if (link?.connected != true) {
+            aiStatus.text = "Сначала подключись к часам (вверху)"
+            return
+        }
+        saveAiFields()
+        if (AiStore.load(this) == null) {
+            aiStatus.text = "Сначала введи ключ"
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 2)
+        }
+        startForegroundService(Intent(this, BridgeService::class.java))
+        btnChat.text = "Остановить чат"
+        aiStatus.text = "Чат запущен. Открой на часах приложение Chat."
+    }
+
+    private fun refreshChatUi() {
+        btnChat.text = if (BridgeService.running) "Остановить чат" else "Запустить чат с часами"
+        if (BridgeService.running && BridgeService.status.isNotEmpty()) aiStatus.text = BridgeService.status
     }
 
     // ---------------------------------------------------------------- Цветное HD: файл приложения

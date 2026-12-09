@@ -1,0 +1,4 @@
+name = "Chat"
+summary = "Ask a school question: type on the watch, the phone answers with AI"
+version = "0.1.0"
+author = "me"

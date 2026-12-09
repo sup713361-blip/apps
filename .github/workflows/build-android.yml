@@ -1,9 +1,13 @@
+# Собирает Android-приложение (apk). Запуск: Actions -> Build Android app -> Run workflow.
 name: Build Android app
 
 on:
   workflow_dispatch:
   push:
     paths: ["android/**", ".github/workflows/build-android.yml"]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -25,6 +29,7 @@ jobs:
           ./gradlew --no-daemon --console=plain testDebugUnitTest assembleDebug 2>&1 | tee build.log
           code=${PIPESTATUS[0]}
           if [ "$code" -ne 0 ]; then
+            # причина сборки в одну аннотацию, чтобы её было видно на экране ошибки
             msg=$(grep -E "^e: |error:|FAILED|What went wrong|Execution failed|not found|Keystore|AssertionError" -A2 build.log | head -30 | sed 's/%/%25/g' | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=Gradle::${msg}"
           fi
@@ -42,3 +47,13 @@ jobs:
           name: reader-android
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete android-latest --cleanup-tag --yes || true
+          gh release create android-latest android/app/build/outputs/apk/debug/app-debug.apk \
+            --title "Приложение для телефона (последняя сборка)" \
+            --notes "app-debug.apk: установи на телефон." \
+            --target "$GITHUB_SHA"
